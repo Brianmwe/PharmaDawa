@@ -359,3 +359,14 @@ async function main() {
 }
 
 main();
+const audit = require('./audit')(db);
+
+// after your JWT auth middleware, before your routes
+app.use(audit.auditMiddleware);
+app.use('/api/activity-logs', authenticate, audit.router);
+
+// inside your login route, after the password check
+if (!ok) { audit.logLogin(req, { username, success: false }); return res.status(401).json({ error: 'Invalid credentials' }); }
+const notice = audit.getLoginNotice(user);   // call before logLogin
+audit.logLogin(req, { user, success: true });
+res.json({ token, user, notice });
