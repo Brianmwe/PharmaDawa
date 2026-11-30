@@ -652,3 +652,151 @@ process.on('unhandledRejection', (e) => { console.error('Unhandled rejection:', 
 bootstrap().then(() => {
   server.listen(CFG.port, CFG.host, () => console.log(`PharmaDawa running at http://${CFG.host}:${CFG.port}`));
 }).catch((e) => { console.error('Startup failed:', e); process.exit(1); });
+'use strict';
+const express = require('express');
+
+/**
+ * PharmaDawa activity log + login notice.
+ * Usage in server.js:  const audit = require('./audit')(db);
+ */
+module.exports = function createAudit(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS activity_log (
+      id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id    INTEGER,
+      username   TEXT,
+      role       TEXT,
+      action     TEXT NOT NULL,
+      method     TEXT,
+      path       TEXT,
+      status     INTEGER,
+      ip         TEXT,
+      user_agent TEXT,
+      details    TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_activity_user    ON activity_log(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at);
+    CREATE INDEX IF NOT EXISTS idx_activity_action  ON activity_log(action);
+  `);
+
+  const insertStmt = db.prepare(`
+    INSERT INTO activity_log
+      (user_id, username, role, action, method, path, status, ip, user_agent, details)
+    VALUES
+      (@user_id, @username, @role, @action, @method, @path, @status, @ip, @user_agent, @details)
+  `);
+
+  /** Save one activity. Never throws, so logging can't break a request. */
+  function logActivity({ user, username, action, method, path, status, ip, userAgent, details }) {
+    try {
+      insertStmt.run({
+        user_id: user?.id ?? null,
+        username: user?.username ?? username ?? null,
+        role: user?.role ?? null,
+        action,
+        method: method ?? null,
+        path: path ?? null,
+        status: status ?? null,
+        ip: ip ?? null,
+        user_agent: userAgent ? String(userAgent).slice(0, 255) : null,
+        details: details ? JSON.stringify(details) : null,
+      });
+    } catch (err) {
+      console.error('Activity log failed:', err.message);
+    }
+  }
+
+  /**
+   * Global middleware. Logs every successful or failed write request
+   * (POST/PUT/PATCH/DELETE) made by a signed-in employee.
+   * Mount it BEFORE your routes. It never stores request bodies,
+   * so passwords and patient data stay out of the log.
+   */
+  function auditMiddleware(req, res, next) {
+    res.on('finish', () => {
+      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return;
+      if (!req.user) return; // set by your JWT auth middleware
+      const path = req.originalUrl.split('?')[0];
+      logActivity({
+        user: req.user,
+        action: `${req.method} ${path}`,
+        method: req.method,
+        path,
+        status: res.statusCode,
+        ip: req.ip,
+        userAgent: req.get('user-agent'),
+      });
+    });
+    next();
+  }
+
+  /** Call inside your login route (success AND failure). */
+  function logLogin(req, { user, username, success }) {
+    logActivity({
+      user,
+      username,
+      action: success ? 'LOGIN' : 'LOGIN_FAILED',
+      method: req.method,
+      path: req.originalUrl.split('?')[0],
+      status: success ? 200 : 401,
+      ip: req.ip,
+      userAgent: req.get('user-agent'),
+    });
+  }
+
+  /** Call inside your logout route, if you have one. */
+  function logLogout(req) {
+    logActivity({ user: req.user, action: 'LOGOUT', method: req.method, path: req.originalUrl, status: 200, ip: req.ip });
+  }
+
+  /**
+   * Message shown in the popup right after login.
+   * Call BEFORE logLogin so "last login" is the previous session.
+   */
+  function getLoginNotice(user) {
+    const last = db
+      .prepare(`SELECT created_at, ip FROM activity_log
+                WHERE user_id = ? AND action = 'LOGIN'
+                ORDER BY id DESC LIMIT 1`)
+      .get(user.id);
+
+    return {
+      title: 'Welcome to PharmaDawa',
+      message:
+        `Hello ${user.username}. Your activity in PharmaDawa is recorded for ` +
+        `security and accountability.` +
+        (last ? ` Last login: ${last.created_at} from ${last.ip || 'unknown IP'}.` : ' This is your first login.'),
+      linkText: 'Read the acceptable-use policy',
+      linkUrl: process.env.POLICY_URL || '/policy',
+    };
+  }
+
+  /** Admin-only API:  GET /api/activity-logs?user_id=&action=&from=&to=&limit=&offset= */
+  const router = express.Router();
+
+  router.get('/', (req, res) => {
+    if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Admins only' });
+
+    const { user_id, action, from, to } = req.query;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+
+    const where = [];
+    const params = {};
+    if (user_id) { where.push('user_id = @user_id'); params.user_id = Number(user_id); }
+    if (action)  { where.push('action LIKE @action'); params.action = `%${action}%`; }
+    if (from)    { where.push('created_at >= @from'); params.from = from; }
+    if (to)      { where.push('created_at <= @to');   params.to = to; }
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+
+    const rows = db
+      .prepare(`SELECT * FROM activity_log ${clause} ORDER BY id DESC LIMIT @limit OFFSET @offset`)
+      .all({ ...params, limit, offset });
+    const { total } = db.prepare(`SELECT COUNT(*) AS total FROM activity_log ${clause}`).get(params);
+
+    res.json({ total, limit, offset, rows });
+  });
+
+  return { logActivity, auditMiddleware, logLogin, logLogout, getLoginNotice, router };
+};
