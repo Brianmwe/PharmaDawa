@@ -1,5 +1,5 @@
 {
-  "name": "pharmaDawa-backend",
+  "name": "PharmaDawa-backend",
   "version": "2.0.0",
   "description": "REST API for the PharmaDawa pharmacy system: inventory, point-of-sale, receipts and user management.",
   "keywords": ["pharmacy", "inventory", "pos", "express", "sqlite"],
@@ -30,7 +30,7 @@
   }
 }
 {
-  "name": "pharmaDawa-backend",
+  "name": "PharmaDawa-backend",
   "version": "2.0.0",
   "description": "REST API for the PharmaDawa pharmacy system: inventory, point-of-sale, receipts and user management.",
   "keywords": ["pharmacy", "inventory", "pos", "express", "sqlite"],
@@ -62,7 +62,7 @@
   }
 }
 {
-  "name": "pharmadawa-backend",
+  "name": "PharmaDawa-backend",
   "version": "2.0.0",
   "description": "REST API for the PharmaDawa pharmacy system: inventory, point-of-sale, receipts and user management.",
   "keywords": ["pharmacy", "inventory", "pos", "express", "sqlite"],
