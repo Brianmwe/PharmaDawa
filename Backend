@@ -784,3 +784,11 @@ async function main() {
 }
 
 main();
+
+app.use(audit.auditMiddleware);
+
+app.use(
+  '/api/activity-logs',
+  authenticate,
+  audit.router
+);
