@@ -1,6 +1,9 @@
+
 'use strict';
 
-// Integration tests for the PharmaDawa API. Needs Node 18+ (global fetch).
+// Integration tests for the PharmaDawa API.
+// Requires Node.js 22.9+.
+
 const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -8,11 +11,17 @@ const path = require('path');
 
 const PORT = Number(process.env.TEST_PORT) || 3999;
 const BASE = `http://127.0.0.1:${PORT}`;
-const DB_FILE = path.join(os.tmpdir(), `pharmadawa-test-${process.pid}-${Date.now()}.db`);
+const DB_FILE = path.join(
+  os.tmpdir(),
+  `pharmadawa-test-${process.pid}-${Date.now()}.db`
+);
+
 const ADMIN_PASSWORD = 'TestPass#12345';
 const TAX_RATE = 0.05;
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms) =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
 const round2 = (n) => Math.round(n * 100) / 100;
 
 let passed = 0;
@@ -32,7 +41,9 @@ async function api(method, url, { token, body, raw } = {}) {
   const headers = {};
   let payload;
 
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
 
   if (raw !== undefined) {
     payload = raw;
@@ -50,294 +61,698 @@ async function api(method, url, { token, body, raw } = {}) {
   });
 
   const type = res.headers.get('content-type') || '';
+
   const data = type.includes('json')
     ? await res.json().catch(() => null)
     : Buffer.from(await res.arrayBuffer());
 
-  return { status: res.status, data, type };
+  return {
+    status: res.status,
+    data,
+    type,
+  };
 }
 
 const login = (username, password) =>
-  api('POST', '/api/auth/login', { body: { username, password } });
+  api('POST', '/api/auth/login', {
+    body: { username, password },
+  });
 
-const listMedicines = async (token) => (await api('GET', '/api/medicines', { token })).data;
+const listMedicines = async (token) =>
+  (await api('GET', '/api/medicines', { token })).data;
+
+// AUTHENTICATION TESTS
 
 async function testAuth() {
-  console.log('Health & auth');
+  console.log('\nHealth & Authentication');
 
   const health = await api('GET', '/api/health');
-  check('health ok', health.data?.status === 'ok');
+  check('Health endpoint works', health.data?.status === 'ok');
 
   const noToken = await api('GET', '/api/medicines');
-  check('no token -> 401', noToken.status === 401);
+  check('No token returns 401', noToken.status === 401);
 
   const wrongPassword = await login('admin', 'wrongpass');
-  check('wrong password -> 401', wrongPassword.status === 401);
+  check('Wrong password returns 401', wrongPassword.status === 401);
 
   const adminLogin = await login('admin', ADMIN_PASSWORD);
-  check('admin login', adminLogin.status === 200 && !!adminLogin.data?.token);
+
+  check(
+    'Admin login',
+    adminLogin.status === 200 && !!adminLogin.data?.token
+  );
 
   const legacy = await api('POST', '/api/login', {
-    body: { username: 'admin', password: ADMIN_PASSWORD },
+    body: {
+      username: 'admin',
+      password: ADMIN_PASSWORD,
+    },
   });
-  check('legacy /api/login alias works', legacy.status === 200);
 
-  const badJson = await api('POST', '/api/auth/login', { raw: '{bad json' });
-  check('malformed JSON -> 400', badJson.status === 400);
+  check(
+    'Legacy login alias works',
+    legacy.status === 200
+  );
+
+  const badJson = await api('POST', '/api/auth/login', {
+    raw: '{bad json',
+  });
+
+  check(
+    'Malformed JSON returns 400',
+    badJson.status === 400
+  );
 
   return adminLogin.data.token;
 }
 
+// INVENTORY TESTS
+
 async function testInventory(admin) {
-  console.log('Inventory');
+  console.log('\nInventory Tests');
 
   const meds = await listMedicines(admin);
-  check('6 seeded medicines', meds.length === 6, `(got ${meds.length})`);
 
-  const para = meds.find((m) => m.name.startsWith('Paracetamol'));
-  const ibu = meds.find((m) => m.name.startsWith('Ibuprofen'));
-  if (!para || !ibu) throw new Error('Seed data missing Paracetamol/Ibuprofen');
+  check(
+    'Six seeded medicines',
+    Array.isArray(meds) && meds.length === 6
+  );
 
-  const search = await api('GET', '/api/medicines?q=paracet', { token: admin });
-  check('search works', search.data.length === 1);
+  const para = meds.find((m) =>
+    m.name.startsWith('Paracetamol')
+  );
 
-  const badId = await api('PUT', '/api/medicines/abc', { token: admin, body: {} });
-  check('bad id -> 400', badId.status === 400);
+  const ibu = meds.find((m) =>
+    m.name.startsWith('Ibuprofen')
+  );
 
-  const base = { name: 'Test', category: 'X', price: 5, stock: 1 };
+  if (!para || !ibu) {
+    throw new Error(
+      'Seed data missing Paracetamol or Ibuprofen'
+    );
+  }
+
+  const search = await api(
+    'GET',
+    '/api/medicines?q=paracet',
+    { token: admin }
+  );
+
+  check(
+    'Medicine search works',
+    search.data.length === 1
+  );
+
+  const badId = await api('PUT', '/api/medicines/abc', {
+    token: admin,
+    body: {},
+  });
+
+  check(
+    'Invalid medicine ID returns 400',
+    badId.status === 400
+  );
+
+  const base = {
+    name: 'Test',
+    category: 'X',
+    price: 5,
+    stock: 1,
+  };
 
   const badDate = await api('POST', '/api/medicines', {
     token: admin,
-    body: { ...base, expiry: '2030-02-31' },
+    body: {
+      ...base,
+      expiry: '2030-02-31',
+    },
   });
-  check('impossible date rejected', badDate.status === 400);
+
+  check(
+    'Impossible expiry date rejected',
+    badDate.status === 400
+  );
 
   const expired = await api('POST', '/api/medicines', {
     token: admin,
-    body: { ...base, expiry: '2020-01-01' },
+    body: {
+      ...base,
+      expiry: '2020-01-01',
+    },
   });
-  check('already-expired stock rejected', expired.status === 400);
+
+  check(
+    'Expired stock rejected',
+    expired.status === 400
+  );
 
   const created = await api('POST', '/api/medicines', {
     token: admin,
-    body: { ...base, expiry: '2035-01-01', barcode: 'BC-1' },
+    body: {
+      ...base,
+      expiry: '2035-01-01',
+      barcode: 'BC-1',
+    },
   });
-  check('create medicine', created.status === 201);
+
+  check(
+    'Medicine creation',
+    created.status === 201
+  );
 
   const duplicate = await api('POST', '/api/medicines', {
     token: admin,
-    body: { ...base, name: 'Test2', expiry: '2035-01-01', barcode: 'BC-1' },
+    body: {
+      ...base,
+      name: 'Test2',
+      expiry: '2035-01-01',
+      barcode: 'BC-1',
+    },
   });
-  check('duplicate barcode -> 409', duplicate.status === 409);
 
-  const barcode = await api('GET', '/api/medicines/barcode/BC-1', { token: admin });
-  check('barcode lookup + sellable flag', barcode.status === 200 && barcode.data.sellable === true);
+  check(
+    'Duplicate barcode returns 409',
+    duplicate.status === 409
+  );
 
-  return { para, ibu, base, created: created.data };
+  const barcode = await api(
+    'GET',
+    '/api/medicines/barcode/BC-1',
+    { token: admin }
+  );
+
+  check(
+    'Barcode lookup and sellable flag',
+    barcode.status === 200 &&
+      barcode.data.sellable === true
+  );
+
+  return {
+    para,
+    ibu,
+    base,
+    created: created.data,
+  };
 }
 
+// SALES TESTS
+
 async function testSales(admin, { para, ibu }) {
-  console.log('Sales');
+  console.log('\nSales Tests');
 
   const quantity = 2;
+
   const sale = await api('POST', '/api/sales', {
     token: admin,
-    body: { items: [{ medicineId: para.id, quantity, price: 0.01 }] },
+    body: {
+      items: [
+        {
+          medicineId: para.id,
+          quantity,
+          price: 0.01,
+        },
+      ],
+    },
   });
-  check('sale created', sale.status === 201);
+
+  check(
+    'Sale created',
+    sale.status === 201
+  );
+
+  if (sale.status !== 201 || !sale.data?.sale) {
+    throw new Error('Sale creation failed; cannot continue sales tests.');
+  }
 
   const subtotal = round2(para.price * quantity);
   const tax = round2(subtotal * TAX_RATE);
   const total = round2(subtotal + tax);
+
   check(
-    `client price ignored (${subtotal.toFixed(2)} + ${tax.toFixed(2)} = ${total.toFixed(2)})`,
-    sale.data?.sale?.subtotal === subtotal &&
+    `Client price ignored (${subtotal.toFixed(2)} + ${tax.toFixed(2)} = ${total.toFixed(2)})`,
+    sale.data.sale.subtotal === subtotal &&
       sale.data.sale.tax === tax &&
       sale.data.sale.total === total,
-    JSON.stringify(sale.data?.sale)
+    JSON.stringify(sale.data.sale)
   );
 
   const saleId = sale.data.sale.saleId;
 
-  const paraAfter = (await listMedicines(admin)).find((m) => m.id === para.id);
-  check('stock deducted', paraAfter.stock === para.stock - quantity);
+  const paraAfter = (await listMedicines(admin))
+    .find((m) => m.id === para.id);
+
+  check(
+    'Stock deducted',
+    paraAfter?.stock === para.stock - quantity
+  );
 
   const oversell = await api('POST', '/api/sales', {
     token: admin,
-    body: { items: [{ medicineId: ibu.id, quantity: ibu.stock + 1 }] },
+    body: {
+      items: [
+        {
+          medicineId: ibu.id,
+          quantity: ibu.stock + 1,
+        },
+      ],
+    },
   });
-  check('oversell blocked', oversell.status === 400);
+
+  check(
+    'Overselling blocked',
+    oversell.status === 400
+  );
 
   const half = Math.floor(ibu.stock / 2) + 1;
+
   const splitOversell = await api('POST', '/api/sales', {
     token: admin,
     body: {
       items: [
-        { medicineId: ibu.id, quantity: half },
-        { medicineId: ibu.id, quantity: half },
+        {
+          medicineId: ibu.id,
+          quantity: half,
+        },
+        {
+          medicineId: ibu.id,
+          quantity: half,
+        },
       ],
     },
   });
-  check('split-line oversell blocked', splitOversell.status === 400);
 
-  const ibuAfter = (await listMedicines(admin)).find((m) => m.id === ibu.id);
-  check('failed sales left stock untouched', ibuAfter.stock === ibu.stock);
-
-  const receipt = await api('GET', `/api/sales/${saleId}/receipt`, { token: admin });
   check(
-    'receipt is a PDF',
-    receipt.type.includes('application/pdf') && receipt.data.subarray(0, 4).toString() === '%PDF'
+    'Split-line overselling blocked',
+    splitOversell.status === 400
+  );
+
+  const ibuAfter = (await listMedicines(admin))
+    .find((m) => m.id === ibu.id);
+
+  check(
+    'Failed sales leave stock untouched',
+    ibuAfter?.stock === ibu.stock
+  );
+
+  const receipt = await api(
+    'GET',
+    `/api/sales/${saleId}/receipt`,
+    { token: admin }
+  );
+
+  check(
+    'Receipt is a PDF',
+    receipt.type.includes('application/pdf') &&
+      receipt.data.subarray(0, 4).toString() === '%PDF'
   );
 
   return saleId;
 }
 
-async function testVoidAndExpiry(admin, { para, base, created }, saleId) {
-  console.log('Void & expiry');
+// VOID AND EXPIRY TESTS
 
-  const voided = await api('POST', `/api/sales/${saleId}/void`, {
-    token: admin,
-    body: { reason: 'Customer returned' },
-  });
-  check('void sale', voided.status === 200);
+async function testVoidAndExpiry(
+  admin,
+  { para, base, created },
+  saleId
+) {
+  console.log('\nVoid & Expiry Tests');
 
-  const restored = (await listMedicines(admin)).find((m) => m.id === para.id);
-  check('stock restored after void', restored.stock === para.stock);
+  const voided = await api(
+    'POST',
+    `/api/sales/${saleId}/void`,
+    {
+      token: admin,
+      body: {
+        reason: 'Customer returned',
+      },
+    }
+  );
 
-  const voidAgain = await api('POST', `/api/sales/${saleId}/void`, {
-    token: admin,
-    body: { reason: 'Again please' },
-  });
-  check('double void -> 409', voidAgain.status === 409);
+  check(
+    'Sale voided',
+    voided.status === 200
+  );
 
-  const expire = await api('PUT', `/api/medicines/${created.id}`, {
-    token: admin,
-    body: { ...base, expiry: '2020-01-01', barcode: 'BC-1' },
-  });
-  check('can mark existing item expired (setup)', expire.status === 200, `(got ${expire.status})`);
+  const restored = (await listMedicines(admin))
+    .find((m) => m.id === para.id);
+
+  check(
+    'Stock restored after void',
+    restored?.stock === para.stock
+  );
+
+  const voidAgain = await api(
+    'POST',
+    `/api/sales/${saleId}/void`,
+    {
+      token: admin,
+      body: {
+        reason: 'Again please',
+      },
+    }
+  );
+
+  check(
+    'Double void returns 409',
+    voidAgain.status === 409
+  );
+
+  const expire = await api(
+    'PUT',
+    `/api/medicines/${created.id}`,
+    {
+      token: admin,
+      body: {
+        ...base,
+        expiry: '2020-01-01',
+        barcode: 'BC-1',
+      },
+    }
+  );
+
+  check(
+    'Existing item can be marked expired',
+    expire.status === 200
+  );
 
   const sellExpired = await api('POST', '/api/sales', {
     token: admin,
-    body: { items: [{ medicineId: created.id, quantity: 1 }] },
+    body: {
+      items: [
+        {
+          medicineId: created.id,
+          quantity: 1,
+        },
+      ],
+    },
   });
-  check('expired item cannot be sold', sellExpired.status === 400);
 
-  const restock = await api('POST', `/api/medicines/${para.id}/restock`, {
-    token: admin,
-    body: { quantity: 10 },
-  });
-  check('restock adds relative stock', restock.data?.stock === para.stock + 10);
+  check(
+    'Expired medicine cannot be sold',
+    sellExpired.status === 400
+  );
+
+  const restock = await api(
+    'POST',
+    `/api/medicines/${para.id}/restock`,
+    {
+      token: admin,
+      body: {
+        quantity: 10,
+      },
+    }
+  );
+
+  check(
+    'Restocking adds relative stock',
+    restock.data?.stock === para.stock + 10
+  );
 }
 
+// USER ROLES AND SESSION TESTS
+
 async function testRolesAndSessions(admin, { para, base }) {
-  console.log('Roles & sessions');
+  console.log('\nRoles & Sessions Tests');
 
   const newUser = await api('POST', '/api/users', {
     token: admin,
-    body: { username: 'Amina', password: 'Pharma#Pass1' },
+    body: {
+      username: 'Amina',
+      password: 'Pharma#Pass1',
+    },
   });
-  check('create pharmacist', newUser.status === 201);
 
-  const pharmacist = (await login('amina', 'Pharma#Pass1')).data?.token;
-  check('pharmacist login (case-insensitive username)', !!pharmacist);
+  check(
+    'Pharmacist account created',
+    newUser.status === 201
+  );
 
-  const addMedicine = await api('POST', '/api/medicines', {
-    token: pharmacist,
-    body: { ...base, expiry: '2035-01-01' },
-  });
-  check('pharmacist cannot add medicine -> 403', addMedicine.status === 403);
+  const pharmacistLogin = await login(
+    'amina',
+    'Pharma#Pass1'
+  );
 
-  const pharmacistSale = await api('POST', '/api/sales', {
-    token: pharmacist,
-    body: { items: [{ medicineId: para.id, quantity: 1 }] },
-  });
-  check('pharmacist can sell', pharmacistSale.status === 201);
+  const pharmacist = pharmacistLogin.data?.token;
 
-  const changePassword = await api('POST', '/api/auth/change-password', {
-    token: pharmacist,
-    body: { currentPassword: 'Pharma#Pass1', newPassword: 'NewPharma#Pass2' },
-  });
-  check('change password', changePassword.status === 200 && !!changePassword.data?.token);
+  check(
+    'Case-insensitive pharmacist login',
+    pharmacistLogin.status === 200 && !!pharmacist
+  );
 
-  const oldToken = await api('GET', '/api/medicines', { token: pharmacist });
-  check('old token revoked after password change', oldToken.status === 401);
+  if (!pharmacist) {
+    throw new Error('Pharmacist login failed; cannot continue role tests.');
+  }
+
+  const addMedicine = await api(
+    'POST',
+    '/api/medicines',
+    {
+      token: pharmacist,
+      body: {
+        ...base,
+        expiry: '2035-01-01',
+      },
+    }
+  );
+
+  check(
+    'Pharmacist cannot add medicine',
+    addMedicine.status === 403
+  );
+
+  const pharmacistSale = await api(
+    'POST',
+    '/api/sales',
+    {
+      token: pharmacist,
+      body: {
+        items: [
+          {
+            medicineId: para.id,
+            quantity: 1,
+          },
+        ],
+      },
+    }
+  );
+
+  check(
+    'Pharmacist can sell',
+    pharmacistSale.status === 201
+  );
+
+  const changePassword = await api(
+    'POST',
+    '/api/auth/change-password',
+    {
+      token: pharmacist,
+      body: {
+        currentPassword: 'Pharma#Pass1',
+        newPassword: 'NewPharma#Pass2',
+      },
+    }
+  );
+
+  check(
+    'Password changed',
+    changePassword.status === 200 &&
+      !!changePassword.data?.token
+  );
+
+  if (changePassword.status !== 200 || !changePassword.data?.token) {
+    throw new Error('Password change failed; cannot continue session tests.');
+  }
+
+  const oldToken = await api(
+    'GET',
+    '/api/medicines',
+    { token: pharmacist }
+  );
+
+  check(
+    'Old token revoked after password change',
+    oldToken.status === 401
+  );
 
   const newToken = changePassword.data.token;
-  const withNewToken = await api('GET', '/api/medicines', { token: newToken });
-  check('new token works', withNewToken.status === 200);
 
-  const users = (await api('GET', '/api/users', { token: admin })).data;
-  const adminId = users.find((u) => u.username === 'admin').id;
-  const deleteSelf = await api('DELETE', `/api/users/${adminId}`, { token: admin });
-  check('cannot delete self', deleteSelf.status === 400);
+  const withNewToken = await api(
+    'GET',
+    '/api/medicines',
+    { token: newToken }
+  );
 
-  const stats = await api('GET', '/api/dashboard/stats', { token: admin });
-  check('dashboard stats', stats.data?.success === true);
+  check(
+    'New token works',
+    withNewToken.status === 200
+  );
 
-  const auditAsAdmin = await api('GET', '/api/audit-logs', { token: admin });
-  check('audit log readable by admin', auditAsAdmin.status === 200);
+  const users = (
+    await api('GET', '/api/users', { token: admin })
+  ).data;
 
-  const auditAsPharmacist = await api('GET', '/api/audit-logs', { token: newToken });
-  check('audit log forbidden for pharmacist', auditAsPharmacist.status === 403);
+  const adminUser = users.find(
+    (u) => u.username === 'admin'
+  );
 
-  const unknown = await api('GET', '/api/nope', { token: admin });
-  check('unknown route -> 404 JSON', unknown.status === 404);
+  if (!adminUser) {
+    throw new Error('Admin account not found.');
+  }
+
+  const deleteSelf = await api(
+    'DELETE',
+    `/api/users/${adminUser.id}`,
+    { token: admin }
+  );
+
+  check(
+    'Admin cannot delete own account',
+    deleteSelf.status === 400
+  );
+
+  const stats = await api(
+    'GET',
+    '/api/dashboard/stats',
+    { token: admin }
+  );
+
+  check(
+    'Dashboard statistics',
+    stats.data?.success === true
+  );
+
+  const auditAsAdmin = await api(
+    'GET',
+    '/api/audit-logs',
+    { token: admin }
+  );
+
+  check(
+    'Admin can read audit logs',
+    auditAsAdmin.status === 200
+  );
+
+  const auditAsPharmacist = await api(
+    'GET',
+    '/api/audit-logs',
+    { token: newToken }
+  );
+
+  check(
+    'Pharmacist cannot read audit logs',
+    auditAsPharmacist.status === 403
+  );
+
+  const unknown = await api(
+    'GET',
+    '/api/nope',
+    { token: admin }
+  );
+
+  check(
+    'Unknown route returns 404',
+    unknown.status === 404
+  );
 }
 
+// BRUTE-FORCE PROTECTION TEST
+
 async function testBruteForce() {
-  console.log('Brute-force protection');
+  console.log('\nBrute-force Protection');
 
   let last;
+
   for (let i = 0; i < 6; i++) {
     last = await login('locktest', 'badbadbad');
   }
-  check('account locked after repeated failures (429)', last.status === 429, `(got ${last.status})`);
+
+  check(
+    'Account locked after repeated failures',
+    last.status === 429
+  );
 }
+
+// RUN ALL TESTS
 
 async function run() {
   const admin = await testAuth();
+
   const inventory = await testInventory(admin);
+
   const saleId = await testSales(admin, inventory);
-  await testVoidAndExpiry(admin, inventory, saleId);
-  await testRolesAndSessions(admin, inventory);
+
+  await testVoidAndExpiry(
+    admin,
+    inventory,
+    saleId
+  );
+
+  await testRolesAndSessions(
+    admin,
+    inventory
+  );
+
   await testBruteForce();
 }
+
+// WAIT FOR SERVER
 
 async function waitForServer(server, timeoutMs = 10000) {
   const start = Date.now();
 
   while (Date.now() - start < timeoutMs) {
     if (server.exitCode !== null) {
-      throw new Error(`Server exited early with code ${server.exitCode}`);
+      throw new Error(
+        `Server exited early with code ${server.exitCode}`
+      );
     }
+
     try {
-      const res = await fetch(`${BASE}/api/health`, { signal: AbortSignal.timeout(1000) });
+      const res = await fetch(
+        `${BASE}/api/health`,
+        { signal: AbortSignal.timeout(1000) }
+      );
+
       if (res.ok) return;
     } catch {
-      // server not up yet
+      // Server is not ready yet.
     }
+
     await sleep(200);
   }
 
   throw new Error('Server did not become healthy in time');
 }
 
+// MAIN EXECUTION
+
 async function main() {
-  const server = spawn(process.execPath, [path.join(__dirname, 'server.js')], {
-    env: {
-      ...process.env,
-      PORT: String(PORT),
-      DB_PATH: DB_FILE,
-      ADMIN_PASSWORD,
-      JWT_SECRET: 'x'.repeat(40),
-      NODE_ENV: 'test',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const server = spawn(
+    process.execPath,
+    [path.join(__dirname, 'server.js')],
+    {
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        DB_PATH: DB_FILE,
+        ADMIN_PASSWORD,
+        JWT_SECRET: 'x'.repeat(40),
+        NODE_ENV: 'test',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
 
   let serverLog = '';
-  server.stdout.on('data', (chunk) => (serverLog += chunk));
-  server.stderr.on('data', (chunk) => (serverLog += chunk));
+
+  server.stdout.on('data', (chunk) => {
+    serverLog += chunk;
+  });
+
+  server.stderr.on('data', (chunk) => {
+    serverLog += chunk;
+  });
 
   try {
     await waitForServer(server);
@@ -347,107 +762,25 @@ async function main() {
     console.log('  ERROR', error.stack || error);
   } finally {
     server.kill('SIGTERM');
+
     await sleep(500);
-    for (const file of [DB_FILE, `${DB_FILE}-wal`, `${DB_FILE}-shm`]) {
+
+    for (const file of [
+      DB_FILE,
+      `${DB_FILE}-wal`,
+      `${DB_FILE}-shm`,
+    ]) {
       fs.rmSync(file, { force: true });
     }
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
-  if (failed) console.log(`\nServer log:\n${serverLog}`);
+
+  if (failed) {
+    console.log(`\nServer log:\n${serverLog}`);
+  }
+
   process.exitCode = failed ? 1 : 0;
 }
 
 main();
-const audit = require('./audit')(db);
-
-// after your JWT auth middleware, before your routes
-app.use(audit.auditMiddleware);
-app.use('/api/activity-logs', authenticate, audit.router);
-
-// inside your login route, after the password check
-if (!ok) { audit.logLogin(req, { username, success: false }); return res.status(401).json({ error: 'Invalid credentials' }); }
-const notice = audit.getLoginNotice(user);   // call before logLogin
-audit.logLogin(req, { user, success: true });
-res.json({ token, user, notice });
-{
-  "name": "pharmadawa-backend",
-  "version": "2.0.0",
-  "description": "REST API for the PharmaDawa pharmacy system: inventory, point-of-sale, receipts and user management.",
-  "keywords": ["pharmacy", "inventory", "pos", "express", "sqlite"],
-  "license": "UNLICENSED",
-  "private": true,
-  "main": "server.js",
-  "engines": {
-    "node": ">=22.9"
-  },
-  "scripts": {
-    "start": "cross-env NODE_ENV=production node server.js",
-    "dev": "node --watch --env-file-if-exists=.env server.js",
-    "check": "node --check server.js && node --check smoke-test.js",
-    "test": "node smoke-test.js",
-    "ci": "npm ci --omit=dev && npm run check && npm test"
-  },
-  "dependencies": {
-    "bcryptjs": "^2.4.3",
-    "better-sqlite3": "^11.0.0",
-    "compression": "^1.7.4",
-    "cors": "^2.8.5",
-    "cross-env": "^7.0.3",
-    "express": "^4.19.2",
-    "express-rate-limit": "^7.2.0",
-    "helmet": "^7.1.0",
-    "joi": "^17.12.0",
-    "jsonwebtoken": "^9.0.2",
-    "pdfkit": "^0.15.0"
-  }
-}
-/**
- * PharmaDawa access popup.
- * Call right after a successful login:
- *   const data = await res.json();
- *   showAccessPopup(data.notice);
- */
-function showAccessPopup(notice) {
-  if (!notice) return;
-
-  const dialog = document.createElement('dialog');
-  dialog.setAttribute('aria-labelledby', 'pd-popup-title');
-  dialog.style.cssText =
-    'max-width:420px;width:90%;border:none;border-radius:12px;padding:24px;' +
-    'box-shadow:0 10px 40px rgba(0,0,0,.25);font-family:system-ui,sans-serif;';
-
-  const title = document.createElement('h2');
-  title.id = 'pd-popup-title';
-  title.textContent = notice.title || 'Welcome';
-  title.style.cssText = 'margin:0 0 12px;font-size:20px;';
-
-  const message = document.createElement('p');
-  message.textContent = notice.message || '';
-  message.style.cssText = 'margin:0 0 16px;line-height:1.5;color:#333;';
-
-  dialog.append(title, message);
-
-  // Only allow same-site or https links
-  if (notice.linkUrl && /^(\/|https:\/\/)/.test(notice.linkUrl)) {
-    const link = document.createElement('a');
-    link.href = notice.linkUrl;
-    link.textContent = notice.linkText || 'Learn more';
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.style.cssText = 'display:block;margin-bottom:20px;color:#0a7d5a;';
-    dialog.append(link);
-  }
-
-  const btn = document.createElement('button');
-  btn.textContent = 'I understand';
-  btn.style.cssText =
-    'padding:10px 18px;border:none;border-radius:8px;background:#0a7d5a;' +
-    'color:#fff;font-size:15px;cursor:pointer;';
-  btn.addEventListener('click', () => dialog.close());
-  dialog.append(btn);
-
-  dialog.addEventListener('close', () => dialog.remove());
-  document.body.appendChild(dialog);
-  dialog.showModal();
-}
