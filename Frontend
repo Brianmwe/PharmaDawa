@@ -23,7 +23,7 @@ const CFG = {
   taxRate: env.TAX_RATE !== undefined ? Number(env.TAX_RATE) : 0.05,
   lowStockThreshold: Number(env.LOW_STOCK_THRESHOLD) || 10,
   expiryWarnDays: Number(env.EXPIRY_WARN_DAYS) || 60,
-  pharmacyName: env.PHARMACY_NAME || 'PharmaDawa Pharmacy',
+  pharmacyName: env.PHARMACY_NAME || 'PharmaDawa',
   trustProxy: env.TRUST_PROXY === 'true',
   seedDemo: env.SEED_DEMO !== undefined ? env.SEED_DEMO === 'true' : env.NODE_ENV !== 'production',
 };
