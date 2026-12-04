@@ -897,3 +897,4 @@ function showAccessPopup(notice) {
 
   dialog.showModal();
 }
+dialog.style.cssText
