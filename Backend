@@ -898,3 +898,14 @@ function showAccessPopup(notice) {
   dialog.showModal();
 }
 dialog.style.cssText
+
+// AUDIT LOGGING MIDDLEWARE
+
+app.use(audit.auditMiddleware);
+
+// ACTIVITY LOG ROUTES
+app.use(
+  '/api/activity-logs',
+  authenticate,
+  audit.router
+);
