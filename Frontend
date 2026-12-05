@@ -26,14 +26,19 @@ const CFG = {
   pharmacyName: env.PHARMACY_NAME || 'PharmaDawa',
   trustProxy: env.TRUST_PROXY === 'true',
   seedDemo: env.SEED_DEMO !== undefined ? env.SEED_DEMO === 'true' : env.NODE_ENV !== 'production',
+  auditRetentionDays: env.AUDIT_RETENTION_DAYS !== undefined ? Number(env.AUDIT_RETENTION_DAYS) : 365, // 0 = keep forever
+  policyUrl: env.POLICY_URL || '/policy.html',
 };
 
 const MAX_LINE_QTY = 1000;
 const MAX_STOCK = 1_000_000;
+const MAX_BODY = 1_000_000;
 
-function fatal(msg) { console.error (`Config error: ${msg}`); process.exit(1); }
+function fatal(msg) { console.error(`Config error: ${msg}`); process.exit(1); }
 if (CFG.jwtSecret.length < 32) fatal('JWT_SECRET must be a random string of at least 32 characters (run: openssl rand -hex 32).');
 if (!Number.isFinite(CFG.taxRate) || CFG.taxRate < 0 || CFG.taxRate > 1) fatal('TAX_RATE must be between 0 and 1 (0.05 = 5%).');
+if (!Number.isFinite(CFG.auditRetentionDays) || CFG.auditRetentionDays < 0) fatal('AUDIT_RETENTION_DAYS must be 0 (keep forever) or a positive number of days.');
+if (!/^(\/|https:\/\/)/.test(CFG.policyUrl)) fatal('POLICY_URL must start with / or https://');
 
 // ---------------------------------------------------------------- small helpers
 class HttpError extends Error {
@@ -46,6 +51,8 @@ const stamp = (iso) => { const d = new Date(iso); return `${localDate(d)} ${pad(
 const nowIso = () => new Date().toISOString();
 const isInt = (v, min, max) => Number.isInteger(v) && v >= min && v <= max;
 const clampInt = (v, min, max, dflt) => { const n = Number.parseInt(v, 10); return Number.isInteger(n) ? Math.min(Math.max(n, min), max) : dflt; };
+// Start of a local calendar day (plus n days) as an ISO string, for date-range filters.
+const dayBound = (s, plus = 0) => { const d = new Date(`${s}T00:00:00`); d.setDate(d.getDate() + plus); return d.toISOString(); };
 
 function parseId(s) {
   if (!/^\d{1,9}$/.test(s) || Number(s) < 1) throw new HttpError(400, 'Invalid ID.');
@@ -120,6 +127,18 @@ db.exec(`
   );
 `);
 
+// Upgrade older databases: the activity log now also records the role and the device used.
+{
+  const have = new Set(db.prepare('PRAGMA table_info(audit_logs)').all().map((c) => c.name));
+  if (!have.has('role')) db.exec('ALTER TABLE audit_logs ADD COLUMN role TEXT');
+  if (!have.has('user_agent')) db.exec('ALTER TABLE audit_logs ADD COLUMN user_agent TEXT');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id, action, id);
+    CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action, id);
+    CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+  `);
+}
+
 const stmtCache = new Map();
 const prep = (sql) => { let s = stmtCache.get(sql); if (!s) { s = db.prepare(sql); stmtCache.set(sql, s); } return s; };
 const get = (sql, ...p) => prep(sql).get(...p);
@@ -132,9 +151,26 @@ function tx(fn) {
 }
 const isUniqueErr = (e) => /UNIQUE constraint failed/i.test(String(e && e.message));
 
-function audit(user, action, detail, ip) {
-  try { run('INSERT INTO audit_logs (user_id, username, action, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?)', user ? user.id : null, user ? user.username : null, action, detail ?? null, ip ?? null, nowIso()); }
-  catch (e) { console.error('audit failed:', e.message); }
+/**
+ * Save one entry in the activity log. Never throws, so logging can't break a request.
+ * `ctx` is the request context (gives the IP address and device); it may be omitted.
+ */
+function audit(user, action, detail, ctx) {
+  try {
+    const ua = ctx && ctx.req ? String(ctx.req.headers['user-agent'] || '').slice(0, 200) : '';
+    run('INSERT INTO audit_logs (user_id, username, role, action, detail, ip, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      user ? user.id : null, user ? user.username : null, user ? user.role : null, action,
+      detail == null ? null : String(detail).slice(0, 500), ctx && ctx.ip ? ctx.ip : null, ua || null, nowIso());
+  } catch (e) { console.error('audit failed:', e.message); }
+}
+
+function pruneAudit() {
+  if (CFG.auditRetentionDays <= 0) return;
+  try {
+    const cutoff = new Date(Date.now() - CFG.auditRetentionDays * 86_400_000).toISOString();
+    const r = run('DELETE FROM audit_logs WHERE created_at < ?', cutoff);
+    if (r.changes) console.log(`Removed ${r.changes} activity log entries older than ${CFG.auditRetentionDays} days.`);
+  } catch (e) { console.error('audit prune failed:', e.message); }
 }
 
 // ---------------------------------------------------------------- passwords & tokens
@@ -181,14 +217,15 @@ function authenticate(req) {
 const userOut = (u) => ({ id: u.id, username: u.username, role: u.role });
 
 // ---------------------------------------------------------------- brute-force protection
-const MAX_FAILS = 5;
+const MAX_FAILS = 5;          // per IP + username
+const MAX_FAILS_PER_IP = 20;  // per IP, across all usernames (stops username-hopping)
 const LOCK_WINDOW_MS = 15 * 60 * 1000;
-const attempts = new Map(); // "ip|username" -> { n, reset }
-function lockedFor(key) {
+const attempts = new Map(); // "ip|username" or "ip|*" -> { n, reset }
+function lockedFor(key, max) {
   const a = attempts.get(key);
   if (!a) return 0;
   if (Date.now() > a.reset) { attempts.delete(key); return 0; }
-  return a.n >= MAX_FAILS ? a.reset - Date.now() : 0;
+  return a.n >= max ? a.reset - Date.now() : 0;
 }
 function recordFail(key) {
   const a = attempts.get(key);
@@ -213,12 +250,13 @@ const raw = (body, headers) => ({ __raw: true, body, headers });
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
+    if (Number(req.headers['content-length']) > MAX_BODY) { req.resume(); return reject(new HttpError(413, 'Request is too large.')); }
     const chunks = [];
     let size = 0;
-    req.on('data', (c) => { size += c.length; if (size <= 1_000_000) chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size <= MAX_BODY) chunks.push(c); });
     req.on('error', reject);
     req.on('end', () => {
-      if (size > 1_000_000) return reject(new HttpError(413, 'Request is too large.'));
+      if (size > MAX_BODY) return reject(new HttpError(413, 'Request is too large.'));
       if (!size) return resolve({});
       try {
         const v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -260,7 +298,10 @@ async function handleApi(req, res, url) {
   const ctx = { req, res, params, query: url.searchParams, ip: clientIp(req), user: null, body: {}, status: 200 };
   if (!hit.r.opts.public) {
     ctx.user = authenticate(req);
-    if (hit.r.opts.roles && !hit.r.opts.roles.includes(ctx.user.role)) throw new HttpError(403, "You don't have permission to do that.");
+    if (hit.r.opts.roles && !hit.r.opts.roles.includes(ctx.user.role)) {
+      audit(ctx.user, 'access_denied', `${req.method} ${url.pathname}`, ctx); // someone tried something above their role
+      throw new HttpError(403, "You don't have permission to do that.");
+    }
   }
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) ctx.body = await readJson(req);
   const out = await hit.r.handler(ctx);
@@ -348,29 +389,57 @@ function receiptLines(s) {
 // ---------------------------------------------------------------- routes: public & session
 route('GET', '/api/health', PUBLIC, () => { get('SELECT 1'); return { status: 'ok' }; });
 
+/**
+ * The message shown in the popup right after sign-in: last visit, a warning if someone
+ * failed to get into this account since then, and a link to the acceptable-use policy.
+ * Must be built BEFORE the new login is written to the log.
+ */
+function buildLoginNotice(u) {
+  const last = get("SELECT created_at, ip FROM audit_logs WHERE user_id = ? AND action = 'login' ORDER BY id DESC LIMIT 1", u.id);
+  const since = last ? last.created_at : u.created_at;
+  const failed = get("SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'login_failed' AND detail = ? AND created_at > ?", u.username, since).n;
+  return {
+    title: `Welcome to ${CFG.pharmacyName}`,
+    message: `Hello ${u.username}. Your activity in ${CFG.pharmacyName} is recorded for security and accountability. `
+      + (last ? `Last sign-in: ${stamp(last.created_at)}${last.ip ? ` from ${last.ip}` : ''}.` : 'This is your first sign-in.'),
+    warning: failed ? `${failed} failed sign-in attempt${failed === 1 ? '' : 's'} on your account since your last visit. If that wasn't you, change your password and tell an admin.` : null,
+    linkText: 'Read the acceptable-use policy',
+    linkUrl: CFG.policyUrl,
+  };
+}
+
 async function loginHandler(ctx) {
   const username = typeof ctx.body.username === 'string' ? ctx.body.username.trim().toLowerCase() : '';
   const password = typeof ctx.body.password === 'string' ? ctx.body.password : '';
   if (!username || !password || username.length > 64 || password.length > 200) throw new HttpError(400, 'Enter your username and password.');
-  const key = `${ctx.ip}|${username}`;
-  const wait = lockedFor(key);
+  const userKey = `${ctx.ip}|${username}`;
+  const ipKey = `${ctx.ip}|*`;
+  const wait = Math.max(lockedFor(userKey, MAX_FAILS), lockedFor(ipKey, MAX_FAILS_PER_IP));
   if (wait) {
     ctx.res.setHeader('Retry-After', Math.ceil(wait / 1000));
+    audit(null, 'login_blocked', username, ctx);
     throw new HttpError(429, `Too many failed attempts. Try again in ${Math.ceil(wait / 60000)} minute(s).`);
   }
   const u = get('SELECT * FROM users WHERE username = ?', username);
   const ok = await verifyPassword(password, u ? u.password_hash : await getDummyHash()); // same work either way
   if (!u || !u.active || !ok) {
-    recordFail(key);
-    audit(null, 'login_failed', username, ctx.ip);
+    recordFail(userKey);
+    recordFail(ipKey);
+    audit(null, 'login_failed', username, ctx);
     throw new HttpError(401, 'Wrong username or password.');
   }
-  attempts.delete(key);
-  audit(u, 'login', null, ctx.ip);
-  return { success: true, token: signToken(u), user: userOut(u) };
+  attempts.delete(userKey);
+  const notice = buildLoginNotice(u);
+  audit(u, 'login', null, ctx);
+  return { success: true, token: signToken(u), user: userOut(u), notice };
 }
 route('POST', '/api/auth/login', PUBLIC, loginHandler);
 route('POST', '/api/login', PUBLIC, loginHandler); // legacy alias
+
+route('POST', '/api/auth/logout', (ctx) => {
+  audit(ctx.user, 'logout', null, ctx); // the app discards its token; this just records the sign-out
+  return { success: true };
+});
 
 route('GET', '/api/config', (ctx) => ({
   success: true, user: userOut(ctx.user), currency: CFG.currency, taxRate: CFG.taxRate,
@@ -383,10 +452,13 @@ route('POST', '/api/auth/change-password', async (ctx) => {
   if (newPassword.length < 8 || newPassword.length > 72) throw new HttpError(400, 'The new password must be 8 to 72 characters.');
   const row = get('SELECT * FROM users WHERE id = ?', ctx.user.id);
   // 400, not 401: the app signs people out on any 401
-  if (!(await verifyPassword(currentPassword, row.password_hash))) throw new HttpError(400, 'Your current password is incorrect.');
+  if (!(await verifyPassword(currentPassword, row.password_hash))) {
+    audit(ctx.user, 'password_change_failed', 'wrong current password', ctx);
+    throw new HttpError(400, 'Your current password is incorrect.');
+  }
   if (newPassword === currentPassword) throw new HttpError(400, 'Choose a password different from the current one.');
   run('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?', await hashPassword(newPassword), row.id);
-  audit(ctx.user, 'password_changed', null, ctx.ip);
+  audit(ctx.user, 'password_changed', null, ctx);
   return { success: true, token: signToken(get('SELECT * FROM users WHERE id = ?', row.id)) };
 });
 
@@ -394,9 +466,9 @@ route('POST', '/api/auth/change-password', async (ctx) => {
 route('GET', '/api/medicines', (ctx) => {
   const term = (ctx.query.get('q') || '').trim();
   const limit = clampInt(ctx.query.get('limit'), 1, 5000, 1000);
+  const like = `%${term.replace(/[\\%_]/g, '\\$&')}%`;
   const rows = term
-    ? all("SELECT * FROM medicines WHERE name LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR barcode = ? ORDER BY name COLLATE NOCASE LIMIT ?",
-      `%${term.replace(/[\\%_]/g, '\\$&')}%`, `%${term.replace(/[\\%_]/g, '\\$&')}%`, term, limit)
+    ? all("SELECT * FROM medicines WHERE name LIKE ? ESCAPE '\\' OR category LIKE ? ESCAPE '\\' OR barcode = ? ORDER BY name COLLATE NOCASE LIMIT ?", like, like, term, limit)
     : all('SELECT * FROM medicines ORDER BY name COLLATE NOCASE LIMIT ?', limit);
   return rows.map(medOut);
 });
@@ -413,7 +485,7 @@ route('POST', '/api/medicines', ADMIN, (ctx) => {
   const t = nowIso();
   try {
     const { lastInsertRowid } = run('INSERT INTO medicines (name, category, price_c, stock, expiry, barcode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', m.name, m.category, m.price_c, m.stock, m.expiry, m.barcode, t, t);
-    audit(ctx.user, 'medicine_created', `${m.name} (id ${lastInsertRowid})`, ctx.ip);
+    audit(ctx.user, 'medicine_created', `${m.name} (id ${lastInsertRowid}), price ${m.price_c / 100}, stock ${m.stock}`, ctx);
     ctx.status = 201;
     return { success: true, ...medOut(get('SELECT * FROM medicines WHERE id = ?', Number(lastInsertRowid))) };
   } catch (e) {
@@ -424,7 +496,8 @@ route('POST', '/api/medicines', ADMIN, (ctx) => {
 
 route('PUT', '/api/medicines/:id', ADMIN, (ctx) => {
   const id = parseId(ctx.params.id);
-  if (!get('SELECT id FROM medicines WHERE id = ?', id)) throw new HttpError(404, 'Medicine not found.');
+  const old = get('SELECT * FROM medicines WHERE id = ?', id);
+  if (!old) throw new HttpError(404, 'Medicine not found.');
   const m = parseMedicine(ctx.body, { requireFuture: false }); // editing may legitimately record an expired batch
   if (barcodeTaken(m.barcode, id)) throw new HttpError(409, 'Another medicine already uses that barcode.');
   try {
@@ -433,7 +506,12 @@ route('PUT', '/api/medicines/:id', ADMIN, (ctx) => {
     if (isUniqueErr(e)) throw new HttpError(409, 'Another medicine already uses that barcode.');
     throw e;
   }
-  audit(ctx.user, 'medicine_updated', `${m.name} (id ${id})`, ctx.ip);
+  const changes = [];
+  if (old.name !== m.name) changes.push(`name "${old.name}" -> "${m.name}"`);
+  if (old.price_c !== m.price_c) changes.push(`price ${old.price_c / 100} -> ${m.price_c / 100}`);
+  if (old.stock !== m.stock) changes.push(`stock ${old.stock} -> ${m.stock}`);
+  if (old.expiry !== m.expiry) changes.push(`expiry ${old.expiry} -> ${m.expiry}`);
+  audit(ctx.user, 'medicine_updated', `${m.name} (id ${id})${changes.length ? `: ${changes.join(', ')}` : ''}`, ctx);
   return { success: true, ...medOut(get('SELECT * FROM medicines WHERE id = ?', id)) };
 });
 
@@ -445,7 +523,7 @@ route('POST', '/api/medicines/:id/restock', ADMIN, (ctx) => {
   if (!r) throw new HttpError(404, 'Medicine not found.');
   if (r.stock + qty > MAX_STOCK) throw new HttpError(400, `Stock can't go above ${MAX_STOCK}.`);
   run('UPDATE medicines SET stock = stock + ?, updated_at = ? WHERE id = ?', qty, nowIso(), id);
-  audit(ctx.user, 'restock', `${r.name} +${qty}`, ctx.ip);
+  audit(ctx.user, 'restock', `${r.name} +${qty} (${r.stock} -> ${r.stock + qty})`, ctx);
   const fresh = get('SELECT * FROM medicines WHERE id = ?', id);
   return { success: true, stock: fresh.stock, medicine: medOut(fresh) };
 });
@@ -486,9 +564,10 @@ route('POST', '/api/sales', (ctx) => {
     }
     return Number(lastInsertRowid);
   });
-  audit(ctx.user, 'sale_created', `sale #${saleId}`, ctx.ip);
+  const sale = loadSale(saleId);
+  audit(ctx.user, 'sale_created', `sale #${saleId}, ${sale.items.length} item(s), total ${CFG.currency} ${sale.total.toFixed(2)}`, ctx);
   ctx.status = 201;
-  return { success: true, sale: loadSale(saleId) };
+  return { success: true, sale };
 });
 
 route('GET', '/api/sales', (ctx) => {
@@ -503,11 +582,15 @@ route('GET', '/api/sales', (ctx) => {
 function ownSale(ctx) {
   const sale = loadSale(parseId(ctx.params.id));
   if (!sale) throw new HttpError(404, 'Sale not found.');
-  if (ctx.user.role !== 'admin' && sale.cashier !== ctx.user.username) throw new HttpError(403, "You don't have permission to view that sale.");
+  if (ctx.user.role !== 'admin' && sale.cashier !== ctx.user.username) {
+    audit(ctx.user, 'access_denied', `receipt of sale #${sale.saleId}`, ctx);
+    throw new HttpError(403, "You don't have permission to view that sale.");
+  }
   return sale;
 }
 route('GET', '/api/sales/:id/receipt', (ctx) => {
   const sale = ownSale(ctx);
+  audit(ctx.user, 'receipt_viewed', `sale #${sale.saleId}`, ctx);
   return raw(buildPdf(receiptLines(sale)), { 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="receipt-${sale.saleId}.pdf"` });
 });
 
@@ -524,7 +607,7 @@ route('POST', '/api/sales/:id/void', ADMIN, (ctx) => {
     }
     run('UPDATE sales SET voided_at = ?, void_reason = ?, voided_by = ? WHERE id = ?', nowIso(), reason, ctx.user.id, id);
   });
-  audit(ctx.user, 'sale_voided', `sale #${id}: ${reason}`, ctx.ip);
+  audit(ctx.user, 'sale_voided', `sale #${id}: ${reason}`, ctx);
   return { success: true, sale: loadSale(id) };
 });
 
@@ -545,7 +628,10 @@ route('GET', '/api/dashboard/stats', (ctx) => {
 });
 
 route('GET', '/api/users', ADMIN, () =>
-  all('SELECT id, username, role, created_at FROM users WHERE active = 1 ORDER BY username').map((u) => ({ ...userOut(u), createdAt: u.created_at })));
+  all(`SELECT u.id, u.username, u.role, u.created_at,
+         (SELECT MAX(a.created_at) FROM audit_logs a WHERE a.user_id = u.id AND a.action = 'login') AS last_login
+       FROM users u WHERE u.active = 1 ORDER BY u.username`)
+    .map((u) => ({ ...userOut(u), createdAt: u.created_at, lastLogin: u.last_login })));
 
 route('POST', '/api/users', ADMIN, async (ctx) => {
   const username = typeof ctx.body.username === 'string' ? ctx.body.username.trim().toLowerCase() : '';
@@ -555,7 +641,7 @@ route('POST', '/api/users', ADMIN, async (ctx) => {
   if (typeof password !== 'string' || password.length < 8 || password.length > 72) throw new HttpError(400, 'Password must be 8 to 72 characters.');
   if (get('SELECT id FROM users WHERE username = ?', username)) throw new HttpError(409, 'That username is already taken.');
   const { lastInsertRowid } = run('INSERT INTO users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)', username, await hashPassword(password), role, nowIso());
-  audit(ctx.user, 'user_created', `${username} (${role})`, ctx.ip);
+  audit(ctx.user, 'user_created', `${username} (${role})`, ctx);
   ctx.status = 201;
   return { success: true, id: Number(lastInsertRowid), username, role };
 });
@@ -567,13 +653,33 @@ route('DELETE', '/api/users/:id', ADMIN, (ctx) => {
   if (!u) throw new HttpError(404, 'User not found.');
   if (u.role === 'admin' && get("SELECT COUNT(*) AS n FROM users WHERE role = 'admin' AND active = 1").n <= 1) throw new HttpError(400, "You can't remove the last admin.");
   run('UPDATE users SET active = 0, token_version = token_version + 1 WHERE id = ?', id); // soft delete keeps sales history intact
-  audit(ctx.user, 'user_removed', u.username, ctx.ip);
+  audit(ctx.user, 'user_removed', u.username, ctx);
   return { success: true };
 });
 
-route('GET', '/api/audit-logs', ADMIN, (ctx) =>
-  all('SELECT id, username, action, detail, ip, created_at FROM audit_logs ORDER BY id DESC LIMIT ?', clampInt(ctx.query.get('limit'), 1, 1000, 200))
-    .map((a) => ({ id: a.id, username: a.username, action: a.action, detail: a.detail, ip: a.ip, createdAt: a.created_at })));
+/**
+ * Activity log (admins only). Returns an array, newest first; the total match count is in the
+ * X-Total-Count header. Optional filters: user, action, from, to (YYYY-MM-DD), limit, offset.
+ */
+route('GET', '/api/audit-logs', ADMIN, (ctx) => {
+  const q = ctx.query;
+  const where = [];
+  const args = [];
+  const user = (q.get('user') || '').trim().toLowerCase();
+  if (user) { where.push('username = ?'); args.push(user); }
+  const action = (q.get('action') || '').trim();
+  if (action) { where.push('action = ?'); args.push(action); }
+  const from = q.get('from');
+  const to = q.get('to');
+  if (from) { if (!validDate(from)) throw new HttpError(400, "'from' must be a real date (YYYY-MM-DD)."); where.push('created_at >= ?'); args.push(dayBound(from)); }
+  if (to) { if (!validDate(to)) throw new HttpError(400, "'to' must be a real date (YYYY-MM-DD)."); where.push('created_at < ?'); args.push(dayBound(to, 1)); }
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const limit = clampInt(q.get('limit'), 1, 1000, 200);
+  const offset = clampInt(q.get('offset'), 0, 10_000_000, 0);
+  ctx.res.setHeader('X-Total-Count', get(`SELECT COUNT(*) AS n FROM audit_logs ${clause}`, ...args).n);
+  return all(`SELECT id, username, role, action, detail, ip, user_agent, created_at FROM audit_logs ${clause} ORDER BY id DESC LIMIT ? OFFSET ?`, ...args, limit, offset)
+    .map((a) => ({ id: a.id, username: a.username, role: a.role, action: a.action, detail: a.detail, ip: a.ip, device: a.user_agent, createdAt: a.created_at }));
+});
 
 // ---------------------------------------------------------------- static frontend
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -622,13 +728,16 @@ async function bootstrap() {
     for (const [n, c, p, s, e, b] of demo) run('INSERT INTO medicines (name, category, price_c, stock, expiry, barcode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', n, c, p * 100, s, e, b, t, t);
     console.log('Loaded demo medicines (set SEED_DEMO=false to skip this).');
   }
+  pruneAudit();
+  setInterval(pruneAudit, 24 * 3600 * 1000).unref();
 }
 
-const server = http.createServer(async (req, res) => {
+const server = http.createServer({ headersTimeout: 15_000, requestTimeout: 30_000 }, async (req, res) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+  if (CFG.trustProxy && req.headers['x-forwarded-proto'] === 'https') res.setHeader('Strict-Transport-Security', 'max-age=31536000');
   try {
     let url;
     try { url = new URL(req.url, 'http://localhost'); } catch { return plain(res, 400, 'Bad request'); }
@@ -652,299 +761,3 @@ process.on('unhandledRejection', (e) => { console.error('Unhandled rejection:', 
 bootstrap().then(() => {
   server.listen(CFG.port, CFG.host, () => console.log(`PharmaDawa running at http://${CFG.host}:${CFG.port}`));
 }).catch((e) => { console.error('Startup failed:', e); process.exit(1); });
-'use strict';
-const express = require('express');
-
-/**
- * PharmaDawa activity log + login notice.
- * Usage in server.js:  const audit = require('./audit')(db);
- */
-module.exports = function createAudit(db) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS activity_log (
-      id         INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id    INTEGER,
-      username   TEXT,
-      role       TEXT,
-      action     TEXT NOT NULL,
-      method     TEXT,
-      path       TEXT,
-      status     INTEGER,
-      ip         TEXT,
-      user_agent TEXT,
-      details    TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-    );
-    CREATE INDEX IF NOT EXISTS idx_activity_user    ON activity_log(user_id, created_at);
-    CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at);
-    CREATE INDEX IF NOT EXISTS idx_activity_action  ON activity_log(action);
-  `);
-
-  const insertStmt = db.prepare(`
-    INSERT INTO activity_log
-      (user_id, username, role, action, method, path, status, ip, user_agent, details)
-    VALUES
-      (@user_id, @username, @role, @action, @method, @path, @status, @ip, @user_agent, @details)
-  `);
-
-  /** Save one activity. Never throws, so logging can't break a request. */
-  function logActivity({ user, username, action, method, path, status, ip, userAgent, details }) {
-    try {
-      insertStmt.run({
-        user_id: user?.id ?? null,
-        username: user?.username ?? username ?? null,
-        role: user?.role ?? null,
-        action,
-        method: method ?? null,
-        path: path ?? null,
-        status: status ?? null,
-        ip: ip ?? null,
-        user_agent: userAgent ? String(userAgent).slice(0, 255) : null,
-        details: details ? JSON.stringify(details) : null,
-      });
-    } catch (err) {
-      console.error('Activity log failed:', err.message);
-    }
-  }
-
-  /**
-   * Global middleware. Logs every successful or failed write request
-   * (POST/PUT/PATCH/DELETE) made by a signed-in employee.
-   * Mount it BEFORE your routes. It never stores request bodies,
-   * so passwords and patient data stay out of the log.
-   */
-  function auditMiddleware(req, res, next) {
-    res.on('finish', () => {
-      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return;
-      if (!req.user) return; // set by your JWT auth middleware
-      const path = req.originalUrl.split('?')[0];
-      logActivity({
-        user: req.user,
-        action: `${req.method} ${path}`,
-        method: req.method,
-        path,
-        status: res.statusCode,
-        ip: req.ip,
-        userAgent: req.get('user-agent'),
-      });
-    });
-    next();
-  }
-
-  /** Call inside your login route (success AND failure). */
-  function logLogin(req, { user, username, success }) {
-    logActivity({
-      user,
-      username,
-      action: success ? 'LOGIN' : 'LOGIN_FAILED',
-      method: req.method,
-      path: req.originalUrl.split('?')[0],
-      status: success ? 200 : 401,
-      ip: req.ip,
-      userAgent: req.get('user-agent'),
-    });
-  }
-
-  /** Call inside your logout route, if you have one. */
-  function logLogout(req) {
-    logActivity({ user: req.user, action: 'LOGOUT', method: req.method, path: req.originalUrl, status: 200, ip: req.ip });
-  }
-
-  /**
-   * Message shown in the popup right after login.
-   * Call BEFORE logLogin so "last login" is the previous session.
-   */
-  function getLoginNotice(user) {
-    const last = db
-      .prepare(`SELECT created_at, ip FROM activity_log
-                WHERE user_id = ? AND action = 'LOGIN'
-                ORDER BY id DESC LIMIT 1`)
-      .get(user.id);
-
-    return {
-      title: 'Welcome to PharmaDawa',
-      message:
-        `Hello ${user.username}. Your activity in PharmaDawa is recorded for ` +
-        `security and accountability.` +
-        (last ? ` Last login: ${last.created_at} from ${last.ip || 'unknown IP'}.` : ' This is your first login.'),
-      linkText: 'Read the acceptable-use policy',
-      linkUrl: process.env.POLICY_URL || '/policy',
-    };
-  }
-
-  /** Admin-only API:  GET /api/activity-logs?user_id=&action=&from=&to=&limit=&offset= */
-  const router = express.Router();
-
-  router.get('/', (req, res) => {
-    if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Admins only' });
-
-    const { user_id, action, from, to } = req.query;
-    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
-    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
-
-    const where = [];
-    const params = {};
-    if (user_id) { where.push('user_id = @user_id'); params.user_id = Number(user_id); }
-    if (action)  { where.push('action LIKE @action'); params.action = `%${action}%`; }
-    if (from)    { where.push('created_at >= @from'); params.from = from; }
-    if (to)      { where.push('created_at <= @to');   params.to = to; }
-    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-
-    const rows = db
-      .prepare(`SELECT * FROM activity_log ${clause} ORDER BY id DESC LIMIT @limit OFFSET @offset`)
-      .all({ ...params, limit, offset });
-    const { total } = db.prepare(`SELECT COUNT(*) AS total FROM activity_log ${clause}`).get(params);
-
-    res.json({ total, limit, offset, rows });
-  });
-
-  return { logActivity, auditMiddleware, logLogin, logLogout, getLoginNotice, router };
-};
-'use strict';
-const express = require('express');
-
-/**
- * PharmaDawa activity log + login notice.
- * Usage in server.js:  const audit = require('./audit')(db);
- */
-module.exports = function createAudit(db) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS activity_log (
-      id         INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id    INTEGER,
-      username   TEXT,
-      role       TEXT,
-      action     TEXT NOT NULL,
-      method     TEXT,
-      path       TEXT,
-      status     INTEGER,
-      ip         TEXT,
-      user_agent TEXT,
-      details    TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-    );
-    CREATE INDEX IF NOT EXISTS idx_activity_user    ON activity_log(user_id, created_at);
-    CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at);
-    CREATE INDEX IF NOT EXISTS idx_activity_action  ON activity_log(action);
-  `);
-
-  const insertStmt = db.prepare(`
-    INSERT INTO activity_log
-      (user_id, username, role, action, method, path, status, ip, user_agent, details)
-    VALUES
-      (@user_id, @username, @role, @action, @method, @path, @status, @ip, @user_agent, @details)
-  `);
-
-  /** Save one activity. Never throws, so logging can't break a request. */
-  function logActivity({ user, username, action, method, path, status, ip, userAgent, details }) {
-    try {
-      insertStmt.run({
-        user_id: user?.id ?? null,
-        username: user?.username ?? username ?? null,
-        role: user?.role ?? null,
-        action,
-        method: method ?? null,
-        path: path ?? null,
-        status: status ?? null,
-        ip: ip ?? null,
-        user_agent: userAgent ? String(userAgent).slice(0, 255) : null,
-        details: details ? JSON.stringify(details) : null,
-      });
-    } catch (err) {
-      console.error('Activity log failed:', err.message);
-    }
-  }
-
-  /**
-   * Global middleware. Logs every successful or failed write request
-   * (POST/PUT/PATCH/DELETE) made by a signed-in employee.
-   * Mount it BEFORE your routes. It never stores request bodies,
-   * so passwords and patient data stay out of the log.
-   */
-  function auditMiddleware(req, res, next) {
-    res.on('finish', () => {
-      if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return;
-      if (!req.user) return; // set by your JWT auth middleware
-      const path = req.originalUrl.split('?')[0];
-      logActivity({
-        user: req.user,
-        action: `${req.method} ${path}`,
-        method: req.method,
-        path,
-        status: res.statusCode,
-        ip: req.ip,
-        userAgent: req.get('user-agent'),
-      });
-    });
-    next();
-  }
-
-  /** Call inside your login route (success AND failure). */
-  function logLogin(req, { user, username, success }) {
-    logActivity({
-      user,
-      username,
-      action: success ? 'LOGIN' : 'LOGIN_FAILED',
-      method: req.method,
-      path: req.originalUrl.split('?')[0],
-      status: success ? 200 : 401,
-      ip: req.ip,
-      userAgent: req.get('user-agent'),
-    });
-  }
-
-  /** Call inside your logout route, if you have one. */
-  function logLogout(req) {
-    logActivity({ user: req.user, action: 'LOGOUT', method: req.method, path: req.originalUrl, status: 200, ip: req.ip });
-  }
-
-  /**
-   * Message shown in the popup right after login.
-   * Call BEFORE logLogin so "last login" is the previous session.
-   */
-  function getLoginNotice(user) {
-    const last = db
-      .prepare(`SELECT created_at, ip FROM activity_log
-                WHERE user_id = ? AND action = 'LOGIN'
-                ORDER BY id DESC LIMIT 1`)
-      .get(user.id);
-
-    return {
-      title: 'Welcome to PharmaDawa',
-      message:
-        `Hello ${user.username}. Your activity in PharmaDawa is recorded for ` +
-        `security and accountability.` +
-        (last ? ` Last login: ${last.created_at} from ${last.ip || 'unknown IP'}.` : ' This is your first login.'),
-      linkText: 'Read the acceptable-use policy',
-      linkUrl: process.env.POLICY_URL || '/policy',
-    };
-  }
-
-  /** Admin-only API:  GET /api/activity-logs?user_id=&action=&from=&to=&limit=&offset= */
-  const router = express.Router();
-
-  router.get('/', (req, res) => {
-    if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Admins only' });
-
-    const { user_id, action, from, to } = req.query;
-    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
-    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
-
-    const where = [];
-    const params = {};
-    if (user_id) { where.push('user_id = @user_id'); params.user_id = Number(user_id); }
-    if (action)  { where.push('action LIKE @action'); params.action = `%${action}%`; }
-    if (from)    { where.push('created_at >= @from'); params.from = from; }
-    if (to)      { where.push('created_at <= @to');   params.to = to; }
-    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-
-    const rows = db
-      .prepare(`SELECT * FROM activity_log ${clause} ORDER BY id DESC LIMIT @limit OFFSET @offset`)
-      .all({ ...params, limit, offset });
-    const { total } = db.prepare(`SELECT COUNT(*) AS total FROM activity_log ${clause}`).get(params);
-
-    res.json({ total, limit, offset, rows });
-  });
-
-  return { logActivity, auditMiddleware, logLogin, logLogout, getLoginNotice, router };
-};
