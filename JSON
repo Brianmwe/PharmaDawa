@@ -37,3 +37,22 @@
     "pdfkit": "^0.15.0"
   }
 }
+{
+  "name": "pharmadawa-backend",
+  "version": "2.1.0",
+  "description": "REST API and web app for the PharmaDawa pharmacy system: inventory, point-of-sale, receipts, user management and an activity log.",
+  "keywords": ["pharmacy", "inventory", "pos", "sqlite"],
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch --env-file-if-exists=.env server.js",
+    "check": "node --check server.js && node --check smoke-test.js",
+    "test": "node smoke-test.js",
+    "ci": "npm run check && npm test"
+  }
+}
