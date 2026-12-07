@@ -13,7 +13,7 @@ const PORT = Number(process.env.TEST_PORT) || 3999;
 const BASE = `http://127.0.0.1:${PORT}`;
 const DB_FILE = path.join(os.tmpdir(), `PharmaDawa-test-${process.pid}-${Date.now()}.db`);
 
-const ADMIN_PASSWORD = 'TestPass#12345';
+const ADMIN_PASSWORD = 'TAdmin1';
 const TAX_RATE = 0.05;
 const FUTURE = '2035-01-01';
 
