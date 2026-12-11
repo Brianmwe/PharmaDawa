@@ -21,7 +21,7 @@ CREATE TABLE medicines (
   updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX idx_medicines_name   ON medicines(name COLLATE NOCASE);
-CREATE INDEX idx_medicines_expiry ON medicines(expiry);
+CREATE INDEX idx_medicines_expiry ON medicines(expiry date);
 
 CREATE TRIGGER medicines_touch AFTER UPDATE ON medicines
 BEGIN
