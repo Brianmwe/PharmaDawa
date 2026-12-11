@@ -11,8 +11,6 @@ const { DatabaseSync } = require('node:sqlite');
 const scrypt = promisify(crypto.scrypt);
 const env = process.env;
 
-// ---------------------------------------------------------------- config
-
 const CFG = {
   port: Number(env.PORT) || 3000,
   host: env.HOST || '127.0.0.1',
