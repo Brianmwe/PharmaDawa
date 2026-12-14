@@ -421,3 +421,11 @@ async function main() {
 }
 
 main();
+// Two simultaneous sales of the last unit: exactly one must win
+const last = (await api('POST', '/api/medicines', { token: admin,
+  body: { name: 'Last Unit', category: 'Test', price: 1, stock: 1, expiry: FUTURE } })).data;
+const results = await Promise.all([1, 2].map(() =>
+  api('POST', '/api/sales', { token: admin, body: { items: [{ medicineId: last.id, quantity: 1 }] } })));
+const statuses = results.map(r => r.status).sort();
+check('Concurrent sale of last unit: one succeeds, one fails', statuses[0] === 201 && statuses[1] === 400);
+check('Stock never negative', (await findMedicine(admin, last.id)).stock === 0);
