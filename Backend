@@ -429,3 +429,15 @@ const results = await Promise.all([1, 2].map(() =>
 const statuses = results.map(r => r.status).sort();
 check('Concurrent sale of last unit: one succeeds, one fails', statuses[0] === 201 && statuses[1] === 400);
 check('Stock never negative', (await findMedicine(admin, last.id)).stock === 0);
+const adminOnly = [
+  ['POST', '/api/users', { username: 'x', password: 'Abcdef#1' }],
+  ['GET', '/api/users'],
+  ['DELETE', `/api/users/${adminUser.id}`],
+  ['PUT', `/api/medicines/${medA.id}`, { ...base, expiry: FUTURE }],
+  ['DELETE', `/api/medicines/${medA.id}`],
+  ['GET', '/api/audit-logs'],
+];
+for (const [m, url, body] of adminOnly) {
+  const r = await api(m, url, { token: pharmacist, body });
+  check(`Pharmacist blocked: ${m} ${url}`, r.status === 403);
+}
