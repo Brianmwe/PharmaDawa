@@ -222,3 +222,6 @@ async function checkout(cartItems, saleKey) {
   return once('checkout', () =>
     request('/sales', { method: 'POST', body: { items }, idempotencyKey: saleKey }));
 }
+if (data === null && res.status !== 204) {
+  throw new ApiError('No complete reply. Check whether this went through before retrying.');
+}
