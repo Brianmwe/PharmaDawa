@@ -206,3 +206,19 @@ const PharmaAPI = (() => {
     voidSale,
   });
 })();
+// accept it in request()
+async function request(endpoint, { method = 'GET', body, auth = true, idempotencyKey } = {}) {
+  // ...after the other headers
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+
+// add near the helpers, and include it in the returned object
+const newSaleKey = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+
+// change checkout
+async function checkout(cartItems, saleKey) {
+  if (!saleKey) throw new ApiError('Missing sale key', 400);
+  // ...your existing validation and merging
+  return once('checkout', () =>
+    request('/sales', { method: 'POST', body: { items }, idempotencyKey: saleKey }));
+}
