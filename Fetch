@@ -1,7 +1,7 @@
 /**
  * pharmadawa-api.js: the single fetch layer for the Pharmadawa frontend.
  *
- * Load it before any other script:  <script src="pharmadawa-api.js"></script>
+ * Load it before any other script:  <script src="PharmaDawa-api.js"></script>
  * It never shows alerts or touches the page (except the optional spinner).
  * Every function returns data or throws an ApiError; the calling code decides
  * how to display the message (use textContent, never innerHTML, for error text).
@@ -14,7 +14,7 @@ const PharmaAPI = (() => {
   'use strict';
 
   const BASE_URL = 'http://localhost:3000/api'; // production: use your https:// API URL
-  const TOKEN_KEY = 'pharmadawa_token';
+  const TOKEN_KEY = 'PharmaDawa_token';
   const LOGIN_PAGE = '/login.html';
   const TIMEOUT_MS = 15000;
 
