@@ -1,5 +1,5 @@
 /**
- * pharmadawa-api.js: the single fetch layer for the Pharmadawa frontend.
+ * PharmaDawa-api.js: the single fetch layer for the PharmaDawa frontend.
  *
  * Load it before any other script:  <script src="PharmaDawa-api.js"></script>
  * It never shows alerts or touches the page (except the optional spinner).
