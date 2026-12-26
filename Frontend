@@ -760,3 +760,5 @@ bootstrap().then(() => {
   server.listen(CFG.port, CFG.host, () => console.log(`PharmaDawa running at http://${CFG.host}:${CFG.port}`));
 }).catch((e) => { console.error('Startup failed:', e); process.exit(1); });
 if (f) return String(f).split(',').pop().trim();
+CREATE INDEX IF NOT EXISTS idx_items_sale ON sale_items(sale_id);
+CREATE INDEX IF NOT EXISTS idx_sales_created ON sales(created_at);
