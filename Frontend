@@ -14,7 +14,7 @@ const env = process.env;
 const CFG = {
   port: Number(env.PORT) || 3000,
   host: env.HOST || '127.0.0.1',
-  dbPath: env.DB_PATH || path.join(__dirname, 'data', 'pharmadawa.db'),
+  dbPath: env.DB_PATH || path.join(__dirname, 'data', 'PharmaDawa.db'),
   jwtSecret: env.JWT_SECRET || '',
   tokenTtlMs: (Number(env.TOKEN_TTL_HOURS) || 12) * 3600 * 1000,
   currency: env.CURRENCY || 'KES',
